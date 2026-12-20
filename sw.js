@@ -1,8 +1,8 @@
 // ==========================================
-// SERVICE WORKER — NEON MORPION (PWA v2.1.0)
+// SERVICE WORKER — NEON MORPION (PWA v3.0.0)
 // ==========================================
 
-const CACHE_NAME = 'neon-morpion-v2.1.0';
+const CACHE_NAME = 'neon-morpion-v3.0.0';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -35,7 +35,7 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Ignore les requêtes WebRTC PeerJS ou tierces (CDN extern)
+  // Ignore les requêtes externes (CDN, brokers WSS) pour le cache statique
   if (!event.request.url.startsWith(self.location.origin)) {
     return;
   }

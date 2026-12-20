@@ -2,7 +2,7 @@
   "id": "/neon-morpion/",
   "name": "NEON MORPION — Cyberpunk Arcade & AR",
   "short_name": "NeonMorpion",
-  "description": "L'arène de morpion futuriste avec mode Tactique 3 pions libre, Chrono Blitz, succès ELO et multijoueur P2P en direct.",
+  "description": "L'arène de morpion futuriste : mode Classique équilibré, Infini Ghost, Chrono Blitz, succès ELO et duel multijoueur en ligne en temps réel.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,6 +1,6 @@
 /**
  * ==========================================================================
- * NEON MORPION — GAMING ENGINE (Architecture 2-Écrans, Tactique, BGM, P2P)
+ * NEON MORPION — GAMING ENGINE (Architecture 2-Écrans, WSS Multi, BGM, FX)
  * ==========================================================================
  */
 
@@ -31,29 +31,6 @@ class SoundController {
     this.muted = !this.muted;
     localStorage.setItem('neon_sound_muted', this.muted);
     return !this.muted;
-  }
-
-  playSelect() {
-    if (this.muted) return;
-    this.init();
-    if (!this.ctx) return;
-
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(520, now);
-    osc.frequency.exponentialRampToValueAtTime(780, now + 0.08);
-
-    gain.gain.setValueAtTime(0.2, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-
-    osc.start(now);
-    osc.stop(now + 0.1);
   }
 
   playMoveX() {
@@ -357,7 +334,7 @@ class ParticleSystem {
     const dpr = window.devicePixelRatio || 1;
     this.canvas.width = window.innerWidth * dpr;
     this.canvas.height = window.innerHeight * dpr;
-    this.ctx.scale(dpr, dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
   spawnSparks(x, y, color = '#55f6ff', count = 22) {
@@ -480,6 +457,8 @@ const boardEl = document.getElementById('board');
 const stageEl = document.getElementById('stage');
 const statusEl = document.getElementById('status');
 const turnEl = document.getElementById('turn');
+const onlineRolePill = document.getElementById('onlineRolePill');
+const onlineRoleVal = document.getElementById('onlineRoleVal');
 const scoreEl = document.getElementById('score');
 const modeEl = document.getElementById('mode');
 const modeLabel = document.getElementById('modeLabel');
@@ -541,11 +520,15 @@ const resetStatsBtn = document.getElementById('resetStatsBtn');
 const multiModal = document.getElementById('multiModal');
 const closeMultiModal = document.getElementById('closeMultiModal');
 const myRoomCode = document.getElementById('myRoomCode');
+const refreshRoomBtn = document.getElementById('refreshRoomBtn');
 const onlineBadge = document.getElementById('onlineBadge');
 const onlineStatusText = document.getElementById('onlineStatusText');
 const copyInviteLinkBtn = document.getElementById('copyInviteLinkBtn');
+const shareInviteBtn = document.getElementById('shareInviteBtn');
+const localMultiHint = document.getElementById('localMultiHint');
 const joinRoomInput = document.getElementById('joinRoomInput');
 const joinRoomBtn = document.getElementById('joinRoomBtn');
+const joinStatusHint = document.getElementById('joinStatusHint');
 
 // Modules
 const sound = new SoundController();
@@ -559,7 +542,9 @@ function showScreen(screenId) {
   if (screenId === 'game') {
     homeScreen.classList.remove('active');
     gameScreen.classList.add('active');
-    sessionStorage.setItem('neon_active_screen', 'game');
+    if (modeEl.value !== 'online') {
+      sessionStorage.setItem('neon_active_screen', 'game');
+    }
   } else {
     gameScreen.classList.remove('active');
     homeScreen.classList.add('active');
@@ -581,22 +566,40 @@ let currentSkin = localStorage.getItem('neon_skin') || 'classic';
 
 let cells = Array(9).fill('');
 let turn = 'X';
+let startingPlayer = 'X';
+let roundNumber = 1;
+let moveSeq = 0;
 let over = false;
 let score = { X: 0, O: 0 };
 let stream = null;
 let winningLine = [];
 
-let selectedPieceIndex = null;
 let playerMoves = { X: [], O: [] };
 let isTabletop = false;
 
-// P2P WebRTC
-let peer = null;
-let connection = null;
+// Multijoueur Temps Réel (MQTT sur WSS multi-broker)
+const MQTT_TOPIC_NS = 'neon-morpion-v3-2026/rooms';
+const ROOM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const MQTT_BROKERS = {
+  E: { id: 'E', name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
+  H: { id: 'H', name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' }
+};
+const BROKER_PRIORITY = ['E', 'H'];
+
+const myClientId = `nm_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+let mqttClient = null;
+let activeBrokerKey = null;
+let onlineRole = null; // 'host' | 'guest' | null
+let onlineState = 'idle'; // 'idle' | 'connecting' | 'waiting' | 'joining' | 'connected'
 let myOnlineSymbol = 'X';
+let opponentId = null;
 let isOnlineConnected = false;
 let currentRoomId = '';
+let onlineSessionToken = 0;
+let joinRetryInterval = null;
+let joinTimeoutTimer = null;
 let pingInterval = null;
+const seenMessageIds = new Set();
 
 // Chrono Blitz
 let blitzInterval = null;
@@ -619,14 +622,14 @@ const WINNING_COMBINATIONS = [
 // ==========================================
 
 const ACHIEVEMENTS = [
-  { id: 'first_win',   icon: '🎯', name: 'Premier Sang',   desc: 'Remporter sa première victoire' },
-  { id: 'tactician',   icon: '🧠', name: 'Grand Stratège', desc: 'Gagner en Mode Tactique libre' },
-  { id: 'speed_demon', icon: '⚡', name: 'Speed Demon',    desc: 'Gagner avec Chrono Blitz actif' },
-  { id: 'streak_3',    icon: '🔥', name: 'En Feu',          desc: 'Série de 3 victoires d’affilée' },
-  { id: 'grandmaster', icon: '👑', name: 'Cyber Légende',   desc: 'Atteindre le Rang Grandmaster' },
-  { id: 'hard_bot',    icon: '🤖', name: 'Terminator',      desc: 'Battre l’IA en mode Difficile' },
-  { id: 'p2p_player',  icon: '🌐', name: 'Netrunner',       desc: 'Jouer un duel en ligne P2P' },
-  { id: 'flex_card',   icon: '📸', name: 'Influenceur',     desc: 'Exporter une Carte Cyber HD' }
+  { id: 'first_win',   icon: '🎯', name: 'Premier Sang',  desc: 'Remporter sa première victoire' },
+  { id: 'duelist',     icon: '⚔️', name: 'Duelliste',     desc: 'Gagner un match 2 joueurs ou En ligne' },
+  { id: 'speed_demon', icon: '⚡', name: 'Speed Demon',   desc: 'Gagner avec Chrono Blitz actif' },
+  { id: 'streak_3',    icon: '🔥', name: 'En Feu',         desc: 'Série de 3 victoires d’affilée' },
+  { id: 'grandmaster', icon: '👑', name: 'Cyber Légende',  desc: 'Atteindre le Rang Grandmaster' },
+  { id: 'hard_bot',    icon: '🤖', name: 'Terminator',     desc: 'Battre l’IA en mode Difficile' },
+  { id: 'p2p_player',  icon: '🌐', name: 'Netrunner',      desc: 'Jouer un duel en ligne avec un ami' },
+  { id: 'flex_card',   icon: '📸', name: 'Influenceur',    desc: 'Exporter une Carte Cyber HD' }
 ];
 
 let unlockedAchievements = JSON.parse(localStorage.getItem('neon_achievements') || '[]');
@@ -675,7 +678,8 @@ function updateStatsModal() {
   statWinrate.textContent = `${winrate}%`;
   statMaxStreak.textContent = maxStreak;
 
-  achievementsCount.textContent = `${unlockedAchievements.length} / ${ACHIEVEMENTS.length}`;
+  const validUnlockedCount = ACHIEVEMENTS.filter((a) => unlockedAchievements.includes(a.id)).length;
+  achievementsCount.textContent = `${validUnlockedCount} / ${ACHIEVEMENTS.length}`;
   achievementsGrid.innerHTML = '';
 
   ACHIEVEMENTS.forEach((ach) => {
@@ -716,14 +720,15 @@ function triggerHaptic(pattern = 20) {
   }
 }
 
+let toastTimer = null;
 function showToast(text) {
   toast.textContent = text;
   toast.classList.add('show');
-  setTimeout(() => toast.classList.remove('show'), 2600);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 2800);
 }
 
 function updateStreakDisplay() {
-  // Synchronise écran de jeu et écran d'accueil
   streakVal.textContent = currentStreak;
   homeStreakVal.textContent = currentStreak;
   homeMaxStreakVal.textContent = maxStreak;
@@ -753,7 +758,7 @@ function recordWin(winner) {
     }
 
     unlockAchievement('first_win');
-    if (rulesEl.value === 'tactical') unlockAchievement('tactician');
+    if (modeEl.value === 'two' || modeEl.value === 'online') unlockAchievement('duelist');
     if (parseInt(blitzTimerEl.value, 10) > 0) unlockAchievement('speed_demon');
     if (currentStreak >= 3) unlockAchievement('streak_3');
     if (getPlayerRank().tier === 'TIER 5') unlockAchievement('grandmaster');
@@ -778,6 +783,18 @@ function recordDraw() {
   updateStreakDisplay();
 }
 
+function getSymbol(player) {
+  return player === 'X' ? (SKINS[currentSkin]?.X || 'X') : (SKINS[currentSkin]?.O || 'O');
+}
+
+function updateRuleInfoBox() {
+  if (rulesEl.value === 'ghost') {
+    ruleInfoBox.innerHTML = `<strong>Règle Infini Ghost :</strong> 3 pions max par joueur. Poser un 4ème pion fait disparaître le 1er (qui clignote). En duel à deux, le 1er joueur alterne à chaque manche.`;
+  } else {
+    ruleInfoBox.innerHTML = `<strong>Règle Classique :</strong> Morpion 9 cases équilibré avec matchs nuls. En duel à deux, le joueur qui commence alterne automatiquement à chaque manche !`;
+  }
+}
+
 // ==========================================
 // 6. MOTEUR DU CHRONO BLITZ
 // ==========================================
@@ -786,6 +803,11 @@ function startBlitzTimer() {
   stopBlitzTimer();
   const seconds = parseInt(blitzTimerEl.value, 10);
   if (seconds <= 0 || over) {
+    timerWrap.classList.remove('active');
+    return;
+  }
+
+  if (modeEl.value === 'online' && !isOnlineConnected) {
     timerWrap.classList.remove('active');
     return;
   }
@@ -823,169 +845,128 @@ function stopBlitzTimer() {
 
 function handleBlitzTimeout() {
   if (over) return;
-  showAnnouncement("TIME'S UP !", `COUP FORCÉ POUR ${turn}`);
+  showAnnouncement("TIME'S UP !", `COUP FORCÉ POUR ${getSymbol(turn)}`);
   triggerShake();
 
+  // En mode en ligne, seul le joueur dont c'est le tour force et envoie le coup
   if (modeEl.value === 'online' && turn !== myOnlineSymbol) return;
-
-  const currentPieces = cells.map((v, i) => (v === turn ? i : null)).filter((v) => v !== null);
-
-  if (rulesEl.value === 'tactical' && currentPieces.length === 3) {
-    const randomFrom = currentPieces[Math.floor(Math.random() * currentPieces.length)];
-    const emptyCells = cells.map((v, i) => (v ? null : i)).filter((v) => v !== null);
-    if (emptyCells.length > 0) {
-      const randomTo = emptyCells[Math.floor(Math.random() * emptyCells.length)];
-      executeTacticalMove(randomFrom, randomTo);
-    }
-    return;
-  }
+  if (modeEl.value === 'ai' && turn === 'O') return;
 
   const available = cells.map((v, i) => (v ? null : i)).filter((v) => v !== null);
   if (available.length > 0) {
     const randomMove = available[Math.floor(Math.random() * available.length)];
-    handleCellClick(randomMove, null);
+    handleCellClick(randomMove, null, false);
   }
 }
 
 // ==========================================
-// 7. MULTIJOUEUR EN LIGNE (P2P WebRTC)
+// 7. MULTIJOUEUR EN LIGNE TEMPS RÉEL (WSS MULTI-BROKER)
 // ==========================================
 
-function initPeer() {
-  if (peer) return;
-
-  const randomCode = Math.random().toString(36).substring(2, 6).toUpperCase();
-  currentRoomId = randomCode;
-  const peerId = `neon-morp-${randomCode}`;
-
-  try {
-    peer = new Peer(peerId, { debug: 1 });
-  } catch (err) {
-    showToast('Erreur initialisation WebRTC.');
-    return;
+function ensureMqttLoaded() {
+  if (typeof window.mqtt !== 'undefined' && typeof window.mqtt.connect === 'function') {
+    return Promise.resolve(window.mqtt);
   }
 
-  peer.on('open', () => {
-    myRoomCode.textContent = currentRoomId;
-    onlineStatusText.textContent = "En attente d'un adversaire... ⏳";
-    onlineBadge.classList.remove('connected');
-  });
-
-  peer.on('connection', (conn) => {
-    setupConnection(conn, 'X');
-  });
-
-  peer.on('error', (err) => {
-    if (err.type === 'unavailable-id') {
-      peer.destroy();
-      peer = null;
-      setTimeout(initPeer, 500);
-    } else {
-      showToast('Connexion P2P indisponible.');
+  return new Promise((resolve, reject) => {
+    const existingFallback = document.querySelector('script[data-mqtt-fallback="1"]');
+    if (existingFallback) {
+      existingFallback.addEventListener('load', () => {
+        if (window.mqtt) resolve(window.mqtt);
+        else reject(new Error('MQTT indisponible'));
+      });
+      existingFallback.addEventListener('error', () => reject(new Error('Échec chargement MQTT')));
+      return;
     }
+
+    const script = document.createElement('script');
+    script.src = 'https://unpkg.com/mqtt@5/dist/mqtt.min.js';
+    script.dataset.mqttFallback = '1';
+    const timer = setTimeout(() => reject(new Error('Délai dépassé chargement réseau')), 6000);
+
+    script.onload = () => {
+      clearTimeout(timer);
+      if (window.mqtt && typeof window.mqtt.connect === 'function') resolve(window.mqtt);
+      else reject(new Error('Module réseau invalide'));
+    };
+    script.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error('Impossible de charger le module multijoueur (vérifie ta connexion).'));
+    };
+    document.head.appendChild(script);
   });
 }
 
-function joinRoom(targetCode) {
-  const code = targetCode.trim().toUpperCase();
-  if (!code) return;
-
-  initPeer();
-
-  showToast(`Connexion au salon ${code}...`);
-  onlineStatusText.textContent = `Recherche du salon ${code}...`;
-
-  const conn = peer.connect(`neon-morp-${code}`);
-  setupConnection(conn, 'O');
+function randomRoomSuffix(length = 4) {
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
+  }
+  return out;
 }
 
-function setupConnection(conn, symbol) {
-  connection = conn;
-  myOnlineSymbol = symbol;
+function parseRoomCode(rawInput) {
+  if (!rawInput) return '';
+  let text = String(rawInput).trim();
 
-  conn.on('open', () => {
-    isOnlineConnected = true;
-    modeEl.value = 'online';
-    modeLabel.textContent = `En ligne (${myOnlineSymbol})`;
-    onlineBadge.classList.add('connected');
-    onlineStatusText.textContent = `Connecté ! Vous êtes ${myOnlineSymbol}`;
+  // Extrait automatiquement le code si l'utilisateur colle un lien complet (?room= ou #room=)
+  const urlMatch = text.match(/[?&#]room=([A-Za-z0-9_-]+)/i);
+  if (urlMatch && urlMatch[1]) {
+    text = urlMatch[1];
+  }
 
-    unlockAchievement('p2p_player');
-
-    showAnnouncement('ADVERSAIRE CONNECTÉ !', `VOUS ÊTES LE JOUEUR ${myOnlineSymbol}`);
-    sound.playWin();
-    triggerShake();
-
-    setTimeout(() => {
-      multiModal.classList.remove('open');
-      showScreen('game');
-    }, 1200);
-
-    newGame(false);
-    startPing();
-  });
-
-  conn.on('data', (data) => {
-    handleRemoteMessage(data);
-  });
-
-  conn.on('close', () => {
-    isOnlineConnected = false;
-    stopPing();
-    modeEl.value = 'ai';
-    modeLabel.textContent = 'vs IA';
-    showAnnouncement('DÉCONNECTÉ', 'Adversaire a quitté la partie');
-    showToast("L'adversaire s'est déconnecté.");
-  });
+  return text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 }
 
-function sendPeerMessage(msg) {
-  if (connection && connection.open) {
-    connection.send(msg);
+function getRoomTopics(code) {
+  const base = `${MQTT_TOPIC_NS}/${code}`;
+  return {
+    meta: `${base}/meta`,
+    events: `${base}/events`
+  };
+}
+
+function getInviteUrl() {
+  const baseUrl = `${window.location.origin}${window.location.pathname}`;
+  return `${baseUrl}?room=${encodeURIComponent(currentRoomId)}`;
+}
+
+function setOnlineBadgeState(statusType, text) {
+  onlineBadge.classList.remove('connected', 'error');
+  if (statusType === 'connected') onlineBadge.classList.add('connected');
+  if (statusType === 'error') onlineBadge.classList.add('error');
+  onlineStatusText.textContent = text;
+}
+
+function setJoinHelperState(text, type = '') {
+  joinStatusHint.classList.remove('error', 'success');
+  if (type) joinStatusHint.classList.add(type);
+  joinStatusHint.textContent = text;
+}
+
+function setShareButtonsEnabled(enabled) {
+  copyInviteLinkBtn.disabled = !enabled;
+  shareInviteBtn.disabled = !enabled;
+}
+
+function updateOnlineRoleHud() {
+  if (modeEl.value === 'online' && isOnlineConnected) {
+    onlineRolePill.style.display = 'inline-flex';
+    onlineRoleVal.textContent = getSymbol(myOnlineSymbol);
+  } else {
+    onlineRolePill.style.display = 'none';
   }
 }
 
-function handleRemoteMessage(msg) {
-  if (!msg || !msg.type) return;
-
-  switch (msg.type) {
-    case 'move':
-      handleCellClick(msg.index, null, true);
-      break;
-
-    case 'move_tactical':
-      executeTacticalMove(msg.from, msg.to, true);
-      break;
-
-    case 'taunt':
-      spawnFloatingEmoji(msg.emoji);
-      break;
-
-    case 'newGame':
-      rulesEl.value = msg.rules;
-      blitzTimerEl.value = msg.blitz;
-      newGame(false);
-      showAnnouncement('REVANCHE !', 'NOUVELLE PARTIE LANCÉE');
-      break;
-
-    case 'ping':
-      sendPeerMessage({ type: 'pong', time: msg.time });
-      break;
-
-    case 'pong':
-      const latency = Math.round((Date.now() - msg.time) / 2);
-      modeLabel.textContent = `P2P 🟢 ${latency}ms`;
-      break;
+function clearJoinTimers() {
+  if (joinRetryInterval) {
+    clearInterval(joinRetryInterval);
+    joinRetryInterval = null;
   }
-}
-
-function startPing() {
-  stopPing();
-  pingInterval = setInterval(() => {
-    if (connection && connection.open) {
-      sendPeerMessage({ type: 'ping', time: Date.now() });
-    }
-  }, 4000);
+  if (joinTimeoutTimer) {
+    clearTimeout(joinTimeoutTimer);
+    joinTimeoutTimer = null;
+  }
 }
 
 function stopPing() {
@@ -995,8 +976,674 @@ function stopPing() {
   }
 }
 
+function startPing() {
+  stopPing();
+  pingInterval = setInterval(() => {
+    if (isOnlineConnected && mqttClient && mqttClient.connected) {
+      publishOnlineEvent('ping', { time: Date.now() });
+    }
+  }, 4500);
+}
+
+function publishHostMeta(status) {
+  if (!mqttClient || !mqttClient.connected || onlineRole !== 'host' || !currentRoomId) return;
+  const topics = getRoomTopics(currentRoomId);
+  const meta = {
+    status,
+    hostId: myClientId,
+    guestId: opponentId,
+    rules: rulesEl.value,
+    blitz: blitzTimerEl.value,
+    updatedAt: Date.now()
+  };
+  try {
+    mqttClient.publish(topics.meta, JSON.stringify(meta), { qos: 1, retain: true });
+  } catch (_) {}
+}
+
+function publishOnlineEvent(type, payload = {}) {
+  if (!mqttClient || !mqttClient.connected || !currentRoomId) return false;
+  const topics = getRoomTopics(currentRoomId);
+  const envelope = {
+    senderId: myClientId,
+    msgId: `${myClientId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    type,
+    payload
+  };
+  try {
+    mqttClient.publish(topics.events, JSON.stringify(envelope), { qos: 1, retain: false });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function buildCanonicalStateSnapshot(extra = {}) {
+  return {
+    hostId: onlineRole === 'host' ? myClientId : opponentId,
+    guestId: onlineRole === 'host' ? opponentId : myClientId,
+    rules: rulesEl.value,
+    blitz: blitzTimerEl.value,
+    starter: startingPlayer,
+    roundNumber,
+    moveSeq,
+    score: { X: score.X, O: score.O },
+    cells: [...cells],
+    playerMoves: {
+      X: [...playerMoves.X],
+      O: [...playerMoves.O]
+    },
+    turn,
+    over,
+    winningLine: [...winningLine],
+    ...extra
+  };
+}
+
+function applyCanonicalStateSnapshot(snap) {
+  if (!snap) return;
+  if (snap.rules === 'classic' || snap.rules === 'ghost') {
+    rulesEl.value = snap.rules;
+    updateRuleInfoBox();
+  }
+  if (snap.blitz !== undefined) {
+    blitzTimerEl.value = String(snap.blitz);
+  }
+  if (Array.isArray(snap.cells) && snap.cells.length === 9) {
+    cells = [...snap.cells];
+  }
+  if (snap.playerMoves && Array.isArray(snap.playerMoves.X) && Array.isArray(snap.playerMoves.O)) {
+    playerMoves = { X: [...snap.playerMoves.X], O: [...snap.playerMoves.O] };
+  } else {
+    playerMoves = { X: [], O: [] };
+  }
+  if (snap.score && typeof snap.score.X === 'number' && typeof snap.score.O === 'number') {
+    score = { X: snap.score.X, O: snap.score.O };
+  }
+  startingPlayer = snap.starter === 'O' ? 'O' : 'X';
+  roundNumber = typeof snap.roundNumber === 'number' ? snap.roundNumber : 1;
+  moveSeq = typeof snap.moveSeq === 'number' ? snap.moveSeq : 0;
+  turn = snap.turn === 'O' ? 'O' : 'X';
+  over = Boolean(snap.over);
+  winningLine = Array.isArray(snap.winningLine) ? [...snap.winningLine] : [];
+
+  render();
+  updateOnlineRoleHud();
+
+  if (!over) {
+    const symTurn = getSymbol(turn);
+    say(turn === myOnlineSymbol
+      ? `Manche ${roundNumber} — À toi de jouer (<span class="accent">${symTurn}</span>) !`
+      : `Manche ${roundNumber} — En attente de ton ami (<span class="accent">${symTurn}</span>)...`
+    );
+    startBlitzTimer();
+  } else {
+    stopBlitzTimer();
+  }
+}
+
+function disconnectOnline(notifyOpponent = true) {
+  onlineSessionToken++;
+  clearJoinTimers();
+  stopPing();
+
+  if (mqttClient) {
+    try {
+      if (notifyOpponent && mqttClient.connected && currentRoomId) {
+        if (isOnlineConnected) {
+          publishOnlineEvent('leave', { reason: 'left' });
+        }
+        if (onlineRole === 'host') {
+          publishHostMeta('closed');
+        }
+      }
+      mqttClient.removeAllListeners();
+      mqttClient.end(true);
+    } catch (_) {}
+    mqttClient = null;
+  }
+
+  activeBrokerKey = null;
+  onlineRole = null;
+  onlineState = 'idle';
+  opponentId = null;
+  isOnlineConnected = false;
+  currentRoomId = '';
+  seenMessageIds.clear();
+  updateOnlineRoleHud();
+  setShareButtonsEnabled(false);
+}
+
+function connectToMqttBroker(brokerKey, timeoutMs = 5500) {
+  const broker = MQTT_BROKERS[brokerKey];
+  if (!broker) return Promise.reject(new Error('Serveur inconnu'));
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const uniqueClientId = `${myClientId}_${Math.random().toString(36).slice(2, 6)}`;
+
+    let client;
+    try {
+      client = window.mqtt.connect(broker.url, {
+        clientId: uniqueClientId,
+        clean: true,
+        connectTimeout: timeoutMs,
+        reconnectPeriod: 2000,
+        keepalive: 25
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const failTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.removeAllListeners();
+        client.end(true);
+      } catch (_) {}
+      reject(new Error(`Timeout serveur ${broker.name}`));
+    }, timeoutMs);
+
+    const onConnect = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(failTimer);
+      client.off('error', onInitialError);
+      resolve({ client, brokerKey });
+    };
+
+    const onInitialError = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(failTimer);
+      try {
+        client.removeAllListeners();
+        client.end(true);
+      } catch (_) {}
+      reject(err || new Error(`Erreur serveur ${broker.name}`));
+    };
+
+    client.once('connect', onConnect);
+    client.once('error', onInitialError);
+  });
+}
+
+async function connectFirstAvailableBroker(preferredKeys = BROKER_PRIORITY) {
+  await ensureMqttLoaded();
+  let lastError = null;
+  for (const key of preferredKeys) {
+    try {
+      return await connectToMqttBroker(key, 5000);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error('Serveurs en ligne momentanément indisponibles.');
+}
+
+function subscribeRoomTopics(client, code) {
+  const topics = getRoomTopics(code);
+  return new Promise((resolve, reject) => {
+    client.subscribe([topics.meta, topics.events], { qos: 1 }, (err) => {
+      if (err) reject(err);
+      else resolve(topics);
+    });
+  });
+}
+
+function attachClientLifecycle(client, code, token) {
+  const topics = getRoomTopics(code);
+
+  client.on('message', (topic, rawPayload) => {
+    if (token !== onlineSessionToken) return;
+    let data;
+    try {
+      data = JSON.parse(rawPayload.toString());
+    } catch (_) {
+      return;
+    }
+
+    if (topic === topics.meta) {
+      handleRoomMetaMessage(data);
+    } else if (topic === topics.events) {
+      handleRoomEventMessage(data);
+    }
+  });
+
+  client.on('reconnect', () => {
+    if (token !== onlineSessionToken) return;
+    if (isOnlineConnected) {
+      modeLabel.textContent = 'Reconnexion... 🟡';
+    } else {
+      setOnlineBadgeState('connecting', 'Reconnexion au serveur...');
+    }
+  });
+
+  client.on('connect', () => {
+    if (token !== onlineSessionToken) return;
+    // Re-subscribe automatiquement après reconnexion mobile / sortie d'arrière-plan
+    client.subscribe([topics.meta, topics.events], { qos: 1 }, () => {
+      if (token !== onlineSessionToken) return;
+      if (onlineRole === 'host' && !isOnlineConnected) {
+        publishHostMeta('waiting');
+        setOnlineBadgeState('waiting', `Salon ${code} actif — En attente d'un ami... ⏳`);
+      } else if (isOnlineConnected) {
+        modeLabel.textContent = `En ligne 🟢 (${getSymbol(myOnlineSymbol)})`;
+        if (onlineRole === 'host') {
+          publishHostMeta('playing');
+          publishOnlineEvent('state_sync', buildCanonicalStateSnapshot());
+        } else {
+          publishOnlineEvent('sync_req', {});
+        }
+      }
+    });
+  });
+
+  client.on('offline', () => {
+    if (token !== onlineSessionToken) return;
+    if (isOnlineConnected) {
+      modeLabel.textContent = 'Réseau instable 🟠';
+    }
+  });
+}
+
+async function createOnlineRoom() {
+  disconnectOnline(true);
+  const token = ++onlineSessionToken;
+
+  onlineRole = 'host';
+  onlineState = 'connecting';
+  myOnlineSymbol = 'X';
+  myRoomCode.textContent = '...';
+  setShareButtonsEnabled(false);
+  setOnlineBadgeState('connecting', 'Connexion au serveur temps réel...');
+  setJoinHelperState("Colle le code de 5 caractères ou le lien d'invitation de ton ami.");
+
+  try {
+    const { client, brokerKey } = await connectFirstAvailableBroker(BROKER_PRIORITY);
+    if (token !== onlineSessionToken) {
+      try { client.end(true); } catch (_) {}
+      return;
+    }
+
+    const code = `${brokerKey}${randomRoomSuffix(4)}`;
+    mqttClient = client;
+    activeBrokerKey = brokerKey;
+    currentRoomId = code;
+
+    attachClientLifecycle(client, code, token);
+    await subscribeRoomTopics(client, code);
+
+    if (token !== onlineSessionToken) {
+      try { client.end(true); } catch (_) {}
+      return;
+    }
+
+    onlineState = 'waiting';
+    myRoomCode.textContent = code;
+    setShareButtonsEnabled(true);
+    publishHostMeta('waiting');
+    setOnlineBadgeState('waiting', `Salon prêt ! En attente d'un ami... ⏳`);
+  } catch (err) {
+    if (token !== onlineSessionToken) return;
+    onlineState = 'idle';
+    myRoomCode.textContent = 'ERREUR';
+    setShareButtonsEnabled(false);
+    setOnlineBadgeState('error', err.message || 'Serveur inaccessible. Vérifie ta connexion.');
+    showToast('Impossible de créer le salon. Réessaie !');
+  }
+}
+
+async function joinOnlineRoom(rawInput) {
+  const code = parseRoomCode(rawInput);
+  if (!code || code.length < 4 || code.length > 8) {
+    setJoinHelperState('Code invalide. Entre un code de 5 caractères (ex: E7K4M).', 'error');
+    showToast('Code de salon invalide.');
+    return;
+  }
+
+  if (onlineRole === 'host' && currentRoomId === code && mqttClient && mqttClient.connected) {
+    setJoinHelperState("C'est ton propre salon ! Envoie ce code à ton ami.", 'error');
+    showToast('Tu ne peux pas rejoindre ton propre salon !');
+    return;
+  }
+
+  multiModal.classList.add('open');
+  disconnectOnline(true);
+  const token = ++onlineSessionToken;
+
+  onlineRole = 'guest';
+  onlineState = 'joining';
+  myOnlineSymbol = 'O';
+  currentRoomId = code;
+  joinRoomInput.value = code;
+  joinRoomBtn.disabled = true;
+  joinRoomBtn.textContent = 'Connexion...';
+  setOnlineBadgeState('connecting', `Connexion au salon ${code}...`);
+  setJoinHelperState(`Recherche du salon ${code} en cours...`);
+
+  const prefix = code[0];
+  const preferredBrokers = MQTT_BROKERS[prefix]
+    ? [prefix, ...BROKER_PRIORITY.filter((k) => k !== prefix)]
+    : BROKER_PRIORITY;
+
+  try {
+    const { client, brokerKey } = await connectFirstAvailableBroker(preferredBrokers);
+    if (token !== onlineSessionToken) {
+      try { client.end(true); } catch (_) {}
+      return;
+    }
+
+    mqttClient = client;
+    activeBrokerKey = brokerKey;
+
+    attachClientLifecycle(client, code, token);
+    await subscribeRoomTopics(client, code);
+
+    if (token !== onlineSessionToken) {
+      try { client.end(true); } catch (_) {}
+      return;
+    }
+
+    setOnlineBadgeState('connecting', `Salon ${code} contacté, attente de l'hôte...`);
+
+    const sendJoinRequest = () => {
+      if (token !== onlineSessionToken || isOnlineConnected) return;
+      publishOnlineEvent('join_req', { clientId: myClientId });
+    };
+
+    sendJoinRequest();
+    joinRetryInterval = setInterval(sendJoinRequest, 2000);
+
+    joinTimeoutTimer = setTimeout(() => {
+      if (token !== onlineSessionToken || isOnlineConnected) return;
+      disconnectOnline(false);
+      resetJoinButtonUI();
+      setOnlineBadgeState('error', `Salon ${code} introuvable ou expiré.`);
+      setJoinHelperState(`Aucun hôte actif sur le code ${code}. Vérifie le code avec ton ami.`, 'error');
+      showToast(`Salon ${code} introuvable.`);
+    }, 14000);
+  } catch (err) {
+    if (token !== onlineSessionToken) return;
+    disconnectOnline(false);
+    resetJoinButtonUI();
+    setOnlineBadgeState('error', 'Impossible de joindre le serveur en ligne.');
+    setJoinHelperState(err.message || 'Vérifie ta connexion Internet et réessaie.', 'error');
+    showToast('Erreur réseau lors de la connexion.');
+  }
+}
+
+function resetJoinButtonUI() {
+  joinRoomBtn.disabled = false;
+  joinRoomBtn.textContent = 'Rejoindre';
+}
+
+function handleRoomMetaMessage(meta) {
+  if (!meta || onlineRole !== 'guest' || isOnlineConnected) return;
+
+  if (meta.status === 'closed') {
+    disconnectOnline(false);
+    resetJoinButtonUI();
+    setOnlineBadgeState('error', 'Ce salon a été fermé par son hôte.');
+    setJoinHelperState("Demande à ton ami de créer un nouveau salon.", 'error');
+    showToast('Salon fermé.');
+    return;
+  }
+
+  if (meta.status === 'playing' && meta.guestId && meta.guestId !== myClientId) {
+    disconnectOnline(false);
+    resetJoinButtonUI();
+    setOnlineBadgeState('error', 'Salon déjà complet (2/2 joueurs).');
+    setJoinHelperState('Ce salon a déjà deux joueurs en duel.', 'error');
+    showToast('Salon complet !');
+    return;
+  }
+
+  if (meta.status === 'waiting' && meta.hostId) {
+    setJoinHelperState(`Salon trouvé ! Synchronisation avec l'hôte...`, 'success');
+  }
+}
+
+function enterOnlineArena() {
+  isOnlineConnected = true;
+  onlineState = 'connected';
+  modeEl.value = 'online';
+  tabletopBtn.style.display = 'none';
+  isTabletop = false;
+  stageEl.classList.remove('tabletop-active');
+
+  clearJoinTimers();
+  resetJoinButtonUI();
+  setOnlineBadgeState('connected', `Connecté ! Tu es ${getSymbol(myOnlineSymbol)}`);
+  setJoinHelperState('Connexion établie ! Lancement du duel...', 'success');
+  modeLabel.textContent = `En ligne 🟢 (${getSymbol(myOnlineSymbol)})`;
+  updateOnlineRoleHud();
+
+  unlockAchievement('p2p_player');
+
+  // Nettoie ?room= ou #room= de l'URL pour éviter un re-join périmé plus tard
+  if (window.location.search.includes('room=') || window.location.hash.includes('room=')) {
+    try {
+      window.history.replaceState({}, '', window.location.pathname);
+    } catch (_) {}
+  }
+
+  sound.playWin();
+  triggerShake();
+
+  multiModal.classList.remove('open');
+  showScreen('game');
+  showAnnouncement('DUEL CONNECTÉ !', `TU JOUES LES ${getSymbol(myOnlineSymbol)}`);
+  startPing();
+}
+
+function handleRoomEventMessage(envelope) {
+  if (!envelope || !envelope.type || envelope.senderId === myClientId) return;
+
+  // Idempotence : ignore les doublons QoS 1
+  if (envelope.msgId) {
+    if (seenMessageIds.has(envelope.msgId)) return;
+    seenMessageIds.add(envelope.msgId);
+    if (seenMessageIds.size > 250) {
+      const oldest = seenMessageIds.values().next().value;
+      seenMessageIds.delete(oldest);
+    }
+  }
+
+  const { type, payload = {}, senderId } = envelope;
+
+  switch (type) {
+    case 'join_req': {
+      if (onlineRole !== 'host') return;
+
+      // Déjà en partie avec un autre invité
+      if (opponentId && opponentId !== senderId && isOnlineConnected) {
+        publishOnlineEvent('room_full', { targetId: senderId });
+        return;
+      }
+
+      const isRejoiningSameGuest = isOnlineConnected && opponentId === senderId;
+      opponentId = senderId;
+
+      if (!isRejoiningSameGuest) {
+        score = { X: 0, O: 0 };
+        roundNumber = 1;
+        startingPlayer = 'X';
+        moveSeq = 0;
+        cells = Array(9).fill('');
+        playerMoves = { X: [], O: [] };
+        turn = startingPlayer;
+        over = false;
+        winningLine = [];
+
+        publishHostMeta('playing');
+        publishOnlineEvent('join_ack', buildCanonicalStateSnapshot({ targetId: senderId }));
+        enterOnlineArena();
+        applyCanonicalStateSnapshot(buildCanonicalStateSnapshot());
+      } else {
+        publishOnlineEvent('join_ack', buildCanonicalStateSnapshot({ targetId: senderId }));
+      }
+      break;
+    }
+
+    case 'room_full': {
+      if (onlineRole === 'guest' && payload.targetId === myClientId && !isOnlineConnected) {
+        disconnectOnline(false);
+        resetJoinButtonUI();
+        setOnlineBadgeState('error', 'Ce salon est déjà complet (2/2 joueurs).');
+        setJoinHelperState('Demande un nouveau code à ton ami.', 'error');
+        showToast('Salon complet !');
+      }
+      break;
+    }
+
+    case 'join_ack': {
+      if (onlineRole !== 'guest' || payload.targetId !== myClientId) return;
+      opponentId = payload.hostId || senderId;
+      myOnlineSymbol = 'O';
+      enterOnlineArena();
+      applyCanonicalStateSnapshot(payload);
+      break;
+    }
+
+    case 'move': {
+      if (!isOnlineConnected || (opponentId && senderId !== opponentId)) return;
+
+      if (payload.roundNumber !== roundNumber || payload.moveSeq > moveSeq + 1) {
+        publishOnlineEvent('sync_req', {});
+        return;
+      }
+      if (payload.moveSeq <= moveSeq) return;
+      if (payload.player !== turn || over || cells[payload.index]) {
+        publishOnlineEvent('sync_req', {});
+        return;
+      }
+
+      moveSeq = payload.moveSeq;
+      handleCellClick(payload.index, null, true);
+      break;
+    }
+
+    case 'new_game': {
+      if (!isOnlineConnected || (opponentId && senderId !== opponentId)) return;
+      if (payload.rules === 'classic' || payload.rules === 'ghost') {
+        rulesEl.value = payload.rules;
+        updateRuleInfoBox();
+      }
+      if (payload.blitz !== undefined) {
+        blitzTimerEl.value = String(payload.blitz);
+      }
+      roundNumber = typeof payload.roundNumber === 'number' ? payload.roundNumber : roundNumber + 1;
+      startingPlayer = payload.starter === 'O' ? 'O' : 'X';
+      newGame(false, false);
+      showAnnouncement(`MANCHE ${roundNumber} !`, `${getSymbol(startingPlayer)} COMMENCE`);
+      break;
+    }
+
+    case 'reset_score': {
+      if (!isOnlineConnected || (opponentId && senderId !== opponentId)) return;
+      score = { X: 0, O: 0 };
+      roundNumber = 1;
+      startingPlayer = 'X';
+      newGame(false, false);
+      showToast('Score réinitialisé pour les deux joueurs !');
+      break;
+    }
+
+    case 'sync_req': {
+      if (isOnlineConnected && onlineRole === 'host') {
+        publishOnlineEvent('state_sync', buildCanonicalStateSnapshot());
+      }
+      break;
+    }
+
+    case 'state_sync': {
+      if (isOnlineConnected && onlineRole === 'guest') {
+        applyCanonicalStateSnapshot(payload);
+      }
+      break;
+    }
+
+    case 'taunt': {
+      if (isOnlineConnected && payload.emoji) {
+        spawnFloatingEmoji(payload.emoji);
+      }
+      break;
+    }
+
+    case 'ping': {
+      if (isOnlineConnected) {
+        publishOnlineEvent('pong', { time: payload.time });
+      }
+      break;
+    }
+
+    case 'pong': {
+      if (isOnlineConnected && typeof payload.time === 'number') {
+        const latency = Math.max(1, Math.round((Date.now() - payload.time) / 2));
+        modeLabel.textContent = `En ligne 🟢 ${latency}ms`;
+      }
+      break;
+    }
+
+    case 'leave': {
+      if (!isOnlineConnected || (opponentId && senderId !== opponentId)) return;
+      isOnlineConnected = false;
+      opponentId = null;
+      stopPing();
+      stopBlitzTimer();
+      modeLabel.textContent = 'Déconnecté 🔴';
+      updateOnlineRoleHud();
+      render();
+      say('Ton adversaire a quitté le salon. Clique sur <span class="accent">← RÉGLAGES</span> pour relancer un duel.');
+      showAnnouncement('DÉCONNECTÉ', 'TON AMI A QUITTÉ LA PARTIE');
+      showToast("L'adversaire a quitté le duel.");
+      break;
+    }
+  }
+}
+
+function openMultiModal(autoCreate = true) {
+  const isLocalHost = ['localhost', '127.0.0.1', ''].includes(window.location.hostname) || window.location.protocol === 'file:';
+  localMultiHint.style.display = isLocalHost ? 'block' : 'none';
+
+  multiModal.classList.add('open');
+
+  if (autoCreate && onlineState === 'idle') {
+    createOnlineRoom();
+  }
+}
+
+// Reconnexion automatique au retour d'arrière-plan mobile (ex: après partage WhatsApp)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && mqttClient && onlineState !== 'idle') {
+    if (!mqttClient.connected) {
+      try {
+        mqttClient.reconnect();
+      } catch (_) {}
+    } else if (onlineRole === 'host' && !isOnlineConnected) {
+      publishHostMeta('waiting');
+    } else if (isOnlineConnected && onlineRole === 'guest') {
+      publishOnlineEvent('sync_req', {});
+    }
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  if (mqttClient && mqttClient.connected && currentRoomId) {
+    if (isOnlineConnected) {
+      publishOnlineEvent('leave', { reason: 'pagehide' });
+    }
+    if (onlineRole === 'host') {
+      publishHostMeta('closed');
+    }
+  }
+});
+
 // ==========================================
-// 8. LOGIQUE DE JEU, MODE TACTIQUE & GHOST
+// 8. LOGIQUE DE JEU (CLASSIQUE & GHOST)
 // ==========================================
 
 function checkWinner(board = cells) {
@@ -1024,15 +1671,11 @@ function say(html) {
 function render() {
   boardEl.innerHTML = '';
 
-  const isTactical = rulesEl.value === 'tactical';
-  const playerPiecesCount = cells.filter((v) => v === turn).length;
-  const isMovePhase = isTactical && playerPiecesCount === 3;
-
   const oldestX = rulesEl.value === 'ghost' && playerMoves.X.length === 3 ? playerMoves.X[0] : null;
   const oldestO = rulesEl.value === 'ghost' && playerMoves.O.length === 3 ? playerMoves.O[0] : null;
 
-  const symX = SKINS[currentSkin]?.X || 'X';
-  const symO = SKINS[currentSkin]?.O || 'O';
+  const symX = getSymbol('X');
+  const symO = getSymbol('O');
 
   cells.forEach((val, index) => {
     const btn = document.createElement('button');
@@ -1046,34 +1689,23 @@ function render() {
       btn.classList.add('ghost-warning');
     }
 
-    if (isMovePhase && !over) {
-      if (val === turn) {
-        if (index === selectedPieceIndex) {
-          btn.classList.add('selected');
-        } else {
-          btn.classList.add('selectable');
-        }
-      } else if (!val && selectedPieceIndex !== null) {
-        btn.classList.add('target-cell');
-      }
-    }
-
     btn.textContent = val === 'X' ? symX : val === 'O' ? symO : '';
     btn.setAttribute('aria-label', `Case ${index + 1}${val ? ', ' + val : ''}`);
 
     const isAiTurn = modeEl.value === 'ai' && turn === 'O';
-    const isOnlineLocked = modeEl.value === 'online' && turn !== myOnlineSymbol;
-    btn.disabled = over || isAiTurn || isOnlineLocked;
+    const isOnlineLocked = modeEl.value === 'online' && (!isOnlineConnected || turn !== myOnlineSymbol);
+    btn.disabled = over || Boolean(val) || isAiTurn || isOnlineLocked;
 
     btn.addEventListener('click', (e) => handleCellClick(index, e, false));
     boardEl.appendChild(btn);
   });
 
-  const curSymbol = turn === 'X' ? symX : symO;
+  const curSymbol = getSymbol(turn);
   turnEl.textContent = over ? '—' : curSymbol;
   if (modeEl.value === 'two') modeLabel.textContent = isTabletop ? 'Tabletop 180°' : '2 joueurs';
   else if (modeEl.value === 'ai') modeLabel.textContent = 'vs IA';
   scoreEl.textContent = `${score.X} — ${score.O}`;
+  updateOnlineRoleHud();
 }
 
 function finish() {
@@ -1082,14 +1714,18 @@ function finish() {
 
   over = true;
   stopBlitzTimer();
-  selectedPieceIndex = null;
   winningLine = result.line;
 
-  const symWinner = result.player ? (result.player === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O) : '';
+  const symWinner = result.player && result.player !== 'draw' ? getSymbol(result.player) : '';
 
   if (result.player === 'draw') {
     sound.playDraw();
-    say('Égalité ! <span class="accent">Bien joué à tous les deux.</span>');
+    const nextStarterSym = getSymbol(startingPlayer === 'X' ? 'O' : 'X');
+    const fairNote = (modeEl.value === 'two' || modeEl.value === 'online')
+      ? ` <span class="accent">${nextStarterSym}</span> commencera la prochaine manche.`
+      : ' <span class="accent">Bien joué à tous les deux.</span>';
+    say(`Match nul !${fairNote}`);
+    showAnnouncement('ÉGALITÉ !', 'MATCH NUL ÉQUILIBRÉ');
     recordDraw();
   } else {
     sound.playWin();
@@ -1101,115 +1737,38 @@ function finish() {
     recordWin(result.player);
 
     const isMe = modeEl.value === 'online' ? result.player === myOnlineSymbol : result.player === 'X';
-    const title = isMe ? `Victoire Explosive (${symWinner}) ! 🏆` : `Victoire du joueur ${symWinner} !`;
-    say(`${title}`);
+    const title = isMe
+      ? `Victoire Explosive (${symWinner}) ! 🏆`
+      : modeEl.value === 'online'
+        ? `Ton adversaire (${symWinner}) remporte la manche !`
+        : `Victoire du joueur ${symWinner} !`;
+    say(title);
   }
 
   render();
   return true;
 }
 
-function executeTacticalMove(fromIndex, toIndex, fromRemote = false) {
-  if (over || !cells[fromIndex] || cells[toIndex]) return;
-
-  const movingPlayer = cells[fromIndex];
-
-  if (modeEl.value === 'online' && !fromRemote) {
-    sendPeerMessage({ type: 'move_tactical', from: fromIndex, to: toIndex });
-  }
-
-  const fromEl = boardEl.children[fromIndex];
-  if (fromEl) {
-    const fromRect = fromEl.getBoundingClientRect();
-    fx.spawnEvaporation(fromRect.left + fromRect.width / 2, fromRect.top + fromRect.height / 2);
-  }
-
-  const toEl = boardEl.children[toIndex];
-  if (toEl) {
-    const toRect = toEl.getBoundingClientRect();
-    const color = movingPlayer === 'X'
-      ? getComputedStyle(document.documentElement).getPropertyValue('--cyan').trim()
-      : getComputedStyle(document.documentElement).getPropertyValue('--pink').trim();
-    fx.spawnSparks(toRect.left + toRect.width / 2, toRect.top + toRect.height / 2, color);
-  }
-
-  cells[fromIndex] = '';
-  cells[toIndex] = movingPlayer;
-  selectedPieceIndex = null;
-
-  if (movingPlayer === 'X') sound.playMoveX();
-  else sound.playMoveO();
-  triggerHaptic(20);
-
-  if (finish()) return;
-
-  turn = turn === 'X' ? 'O' : 'X';
-  render();
-
-  const symTurn = turn === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O;
-  const isMyTurnOnline = modeEl.value === 'online' && turn === myOnlineSymbol;
-  if (modeEl.value === 'online') {
-    say(isMyTurnOnline ? `À vous de jouer, joueur <span class="accent">${symTurn}</span> !` : `En attente du joueur <span class="accent">${symTurn}</span>...`);
-  } else {
-    const pCount = cells.filter((v) => v === turn).length;
-    if (rulesEl.value === 'tactical' && pCount === 3) {
-      say(`Au joueur <span class="accent">${symTurn}</span> : choisis un pion à déplacer.`);
-    } else {
-      say(`Au joueur <span class="accent">${symTurn}</span> de jouer.`);
-    }
-  }
-
-  startBlitzTimer();
-
-  if (modeEl.value === 'ai' && turn === 'O') {
-    setTimeout(aiTurn, 340);
-  }
-}
-
 function handleCellClick(index, event, fromRemote = false) {
   if (over) return;
-
-  if (modeEl.value === 'online' && !fromRemote && turn !== myOnlineSymbol) {
-    return;
-  }
-
-  const isTactical = rulesEl.value === 'tactical';
-  const playerPiecesCount = cells.filter((v) => v === turn).length;
-  const symTurn = turn === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O;
-
-  if (isTactical && playerPiecesCount === 3) {
-    if (cells[index] === turn) {
-      selectedPieceIndex = index;
-      sound.playSelect();
-      triggerHaptic(14);
-      render();
-      say(`Pion <span class="accent">${symTurn}</span> sélectionné. Choisis une case vide où le déplacer.`);
-      return;
-    }
-
-    if (selectedPieceIndex !== null && !cells[index]) {
-      executeTacticalMove(selectedPieceIndex, index, fromRemote);
-      return;
-    }
-
-    if (selectedPieceIndex === null && !cells[index]) {
-      say(`⚠️ <span class="accent">Sélectionne d'abord</span> un de tes pions pour le déplacer !`);
-      triggerHaptic(12);
-      return;
-    }
-
-    return;
-  }
-
   if (cells[index]) return;
 
-  const rect = event ? event.currentTarget.getBoundingClientRect() : (boardEl.children[index] ? boardEl.children[index].getBoundingClientRect() : null);
+  if (modeEl.value === 'online' && !fromRemote) {
+    if (!isOnlineConnected || turn !== myOnlineSymbol) return;
+    moveSeq++;
+    publishOnlineEvent('move', {
+      index,
+      player: myOnlineSymbol,
+      roundNumber,
+      moveSeq
+    });
+  }
+
+  const rect = event && event.currentTarget
+    ? event.currentTarget.getBoundingClientRect()
+    : (boardEl.children[index] ? boardEl.children[index].getBoundingClientRect() : null);
   const clickX = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
   const clickY = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
-
-  if (modeEl.value === 'online' && !fromRemote) {
-    sendPeerMessage({ type: 'move', index });
-  }
 
   if (turn === 'X') {
     sound.playMoveX();
@@ -1247,17 +1806,15 @@ function handleCellClick(index, event, fromRemote = false) {
   turn = turn === 'X' ? 'O' : 'X';
   render();
 
-  const nextSym = turn === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O;
-  const isMyTurnOnline = modeEl.value === 'online' && turn === myOnlineSymbol;
+  const nextSym = getSymbol(turn);
   if (modeEl.value === 'online') {
-    say(isMyTurnOnline ? `À vous de jouer, joueur <span class="accent">${nextSym}</span> !` : `En attente du joueur <span class="accent">${nextSym}</span>...`);
+    const isMyTurnOnline = turn === myOnlineSymbol;
+    say(isMyTurnOnline
+      ? `À toi de jouer (<span class="accent">${nextSym}</span>) !`
+      : `En attente de ton ami (<span class="accent">${nextSym}</span>)...`
+    );
   } else {
-    const nextPlayerCount = cells.filter((v) => v === turn).length;
-    if (rulesEl.value === 'tactical' && nextPlayerCount === 3) {
-      say(`Au joueur <span class="accent">${nextSym}</span> : choisis un pion à déplacer.`);
-    } else {
-      say(`Au joueur <span class="accent">${nextSym}</span> de jouer.`);
-    }
+    say(`Au joueur <span class="accent">${nextSym}</span> de jouer.`);
   }
 
   startBlitzTimer();
@@ -1268,42 +1825,28 @@ function handleCellClick(index, event, fromRemote = false) {
 }
 
 // ==========================================
-// 9. IA TACTIQUE & MINIMAX
+// 9. IA MINIMAX & GHOST
 // ==========================================
 
 function aiTurn() {
-  if (over) return;
-
-  const isTactical = rulesEl.value === 'tactical';
-  const aiPieces = cells.map((v, i) => (v === 'O' ? i : null)).filter((v) => v !== null);
-
-  if (isTactical && aiPieces.length === 3) {
-    const bestTactical = getBestTacticalMove('O');
-    if (bestTactical) {
-      executeTacticalMove(bestTactical.from, bestTactical.to, false);
-      return;
-    }
-  }
+  if (over || modeEl.value !== 'ai' || turn !== 'O') return;
 
   let move;
   if (rulesEl.value === 'classic') {
     if (levelEl.value === 'hard') {
-      move = bestMove(cells, 'O').index;
+      // Sur plateau vide, joue directement centre/coin pour instantanéité mobile
+      if (cells.every((c) => !c)) {
+        move = 4;
+      } else {
+        move = bestMove(cells, 'O').index;
+      }
     } else {
       const empty = cells.map((v, i) => (v ? null : i)).filter((v) => v !== null);
       const winMove = findWinning(cells, 'O') ?? findWinning(cells, 'X');
       move = winMove !== null ? winMove : empty[Math.floor(Math.random() * empty.length)];
     }
-  } else if (rulesEl.value === 'ghost') {
-    move = getGhostAiMove();
   } else {
-    const winMove = findWinning(cells, 'O') ?? findWinning(cells, 'X');
-    if (winMove !== null) move = winMove;
-    else if (!cells[4]) move = 4;
-    else {
-      const corners = [0, 2, 6, 8].filter((i) => !cells[i]);
-      move = corners.length > 0 ? corners[Math.floor(Math.random() * corners.length)] : cells.findIndex((v) => !v);
-    }
+    move = getGhostAiMove();
   }
 
   if (move === undefined || move === null || move === -1) return;
@@ -1314,70 +1857,6 @@ function aiTurn() {
   if (Math.random() < 0.2) {
     setTimeout(() => spawnFloatingEmoji('💀'), 400);
   }
-}
-
-function getBestTacticalMove(player) {
-  const opponent = player === 'O' ? 'X' : 'O';
-  const myPieces = cells.map((v, i) => (v === player ? i : null)).filter((v) => v !== null);
-  const emptyCells = cells.map((v, i) => (v ? null : i)).filter((v) => v !== null);
-
-  for (const from of myPieces) {
-    for (const to of emptyCells) {
-      cells[from] = '';
-      cells[to] = player;
-      const w = checkWinner(cells);
-      cells[from] = player;
-      cells[to] = '';
-
-      if (w && w.player === player) {
-        return { from, to };
-      }
-    }
-  }
-
-  for (const from of myPieces) {
-    for (const to of emptyCells) {
-      cells[from] = '';
-      cells[to] = player;
-
-      let opponentCanWin = false;
-      const oppPieces = cells.map((v, i) => (v === opponent ? i : null)).filter((v) => v !== null);
-      const remainingEmpty = cells.map((v, i) => (v ? null : i)).filter((v) => v !== null);
-
-      for (const oppFrom of oppPieces) {
-        for (const oppTo of remainingEmpty) {
-          cells[oppFrom] = '';
-          cells[oppTo] = opponent;
-          const oppWin = checkWinner(cells);
-          cells[oppFrom] = opponent;
-          cells[oppTo] = '';
-
-          if (oppWin && oppWin.player === opponent) {
-            opponentCanWin = true;
-            break;
-          }
-        }
-        if (opponentCanWin) break;
-      }
-
-      cells[from] = player;
-      cells[to] = '';
-
-      if (!opponentCanWin) {
-        return { from, to };
-      }
-    }
-  }
-
-  for (const from of myPieces) {
-    if (emptyCells.includes(4) && from !== 4) {
-      return { from, to: 4 };
-    }
-  }
-
-  const randomFrom = myPieces[Math.floor(Math.random() * myPieces.length)];
-  const randomTo = emptyCells[Math.floor(Math.random() * emptyCells.length)];
-  return { from: randomFrom, to: randomTo };
 }
 
 function findWinning(board, player) {
@@ -1463,8 +1942,8 @@ document.querySelectorAll('.taunt-btn').forEach((btn) => {
     const emoji = btn.dataset.emoji;
     spawnFloatingEmoji(emoji);
 
-    if (modeEl.value === 'online') {
-      sendPeerMessage({ type: 'taunt', emoji });
+    if (modeEl.value === 'online' && isOnlineConnected) {
+      publishOnlineEvent('taunt', { emoji });
     }
   });
 });
@@ -1478,8 +1957,8 @@ function exportCyberCard() {
 
   const rank = getPlayerRank();
   const winrate = userStats.games > 0 ? Math.round((userStats.wins / userStats.games) * 100) : 0;
-  const symX = SKINS[currentSkin]?.X || 'X';
-  const symO = SKINS[currentSkin]?.O || 'O';
+  const symX = getSymbol('X');
+  const symO = getSymbol('O');
 
   const canvas = document.createElement('canvas');
   canvas.width = 1080;
@@ -1596,27 +2075,47 @@ function exportCyberCard() {
 // 12. CYCLE DE VIE & ÉVÉNEMENTS
 // ==========================================
 
-function newGame(broadcast = true) {
+function newGame(broadcast = true, advanceRound = false) {
   stopBlitzTimer();
+
+  const isTwoPlayerMode = modeEl.value === 'two' || modeEl.value === 'online';
+  if (advanceRound && isTwoPlayerMode) {
+    roundNumber++;
+    startingPlayer = roundNumber % 2 === 1 ? 'X' : 'O';
+  } else if (!isTwoPlayerMode) {
+    roundNumber = 1;
+    startingPlayer = 'X';
+  }
+
   cells = Array(9).fill('');
   playerMoves = { X: [], O: [] };
-  selectedPieceIndex = null;
-  turn = 'X';
+  moveSeq = 0;
+  turn = startingPlayer;
   over = false;
   winningLine = [];
   render();
 
-  const symTurn = turn === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O;
+  const symTurn = getSymbol(turn);
 
   if (modeEl.value === 'online') {
-    say(myOnlineSymbol === 'X' ? `À vous de commencer, joueur <span class="accent">${symTurn}</span> !` : `En attente du premier coup de <span class="accent">${symTurn}</span>...`);
+    if (!isOnlineConnected) {
+      say('Aucun adversaire connecté. Ouvre un salon depuis <span class="accent">← RÉGLAGES</span>.');
+      return;
+    }
+    say(myOnlineSymbol === turn
+      ? `Manche ${roundNumber} — À toi de commencer (<span class="accent">${symTurn}</span>) !`
+      : `Manche ${roundNumber} — En attente du premier coup de <span class="accent">${symTurn}</span>...`
+    );
     if (broadcast) {
-      sendPeerMessage({
-        type: 'newGame',
+      publishOnlineEvent('new_game', {
         rules: rulesEl.value,
-        blitz: blitzTimerEl.value
+        blitz: blitzTimerEl.value,
+        starter: startingPlayer,
+        roundNumber
       });
     }
+  } else if (modeEl.value === 'two') {
+    say(`Manche ${roundNumber} — Au joueur <span class="accent">${symTurn}</span> de commencer.`);
   } else {
     say(`Au joueur <span class="accent">${symTurn}</span> de commencer.`);
   }
@@ -1626,23 +2125,45 @@ function newGame(broadcast = true) {
 
 function resetScore() {
   score = { X: 0, O: 0 };
+  roundNumber = 1;
+  startingPlayer = 'X';
   currentStreak = 0;
   localStorage.setItem('neon_streak', '0');
   updateStreakDisplay();
-  newGame();
+
+  if (modeEl.value === 'online' && isOnlineConnected) {
+    publishOnlineEvent('reset_score', {});
+    newGame(false, false);
+  } else {
+    newGame(false, false);
+  }
+
   showToast('Scores et séries réinitialisés !');
 }
 
 // Navigation Écrans (Start & Back)
 startBtn.addEventListener('click', () => {
   sound.init();
+
+  if (modeEl.value === 'online' && !isOnlineConnected) {
+    openMultiModal(true);
+    return;
+  }
+
   sound.playAnnounce();
+  roundNumber = 1;
+  startingPlayer = 'X';
+  score = { X: 0, O: 0 };
   showScreen('game');
-  newGame(true);
+  newGame(false, false);
 });
 
 backToMenuBtn.addEventListener('click', () => {
-  if (!over && cells.some(Boolean)) {
+  if (modeEl.value === 'online' && isOnlineConnected) {
+    const confirmLeave = window.confirm('Tu es en duel en ligne. Quitter la partie et fermer le salon ?');
+    if (!confirmLeave) return;
+    disconnectOnline(true);
+  } else if (!over && cells.some(Boolean)) {
     const confirmLeave = window.confirm('Une partie est en cours. Veux-tu vraiment revenir aux réglages ?');
     if (!confirmLeave) return;
   }
@@ -1650,12 +2171,21 @@ backToMenuBtn.addEventListener('click', () => {
 });
 
 homeMultiBtn.addEventListener('click', () => {
-  initPeer();
-  multiModal.classList.add('open');
+  sound.init();
+  modeEl.value = 'online';
+  tabletopBtn.style.display = 'none';
+  openMultiModal(true);
 });
 
 // Boutons In-Game
-restartBtn.addEventListener('click', () => newGame(true));
+restartBtn.addEventListener('click', () => {
+  if (modeEl.value === 'online' && !isOnlineConnected) {
+    openMultiModal(true);
+    return;
+  }
+  newGame(true, true);
+});
+
 resetScoreBtn.addEventListener('click', resetScore);
 
 tabletopBtn.addEventListener('click', () => {
@@ -1664,7 +2194,7 @@ tabletopBtn.addEventListener('click', () => {
   tabletopBtn.classList.toggle('primary', isTabletop);
   tabletopBtn.textContent = isTabletop ? '✓ Table ON' : '🔄 Table 180°';
   render();
-  say(`Au joueur <span class="accent">${turn === 'X' ? SKINS[currentSkin]?.X : SKINS[currentSkin]?.O}</span> de jouer.`);
+  say(`Au joueur <span class="accent">${getSymbol(turn)}</span> de jouer.`);
   showToast(isTabletop ? 'Mode Tabletop actif (180°) 📱' : 'Mode normal restauré');
 });
 
@@ -1678,29 +2208,26 @@ modeEl.addEventListener('change', () => {
   }
 
   if (modeEl.value === 'online') {
-    initPeer();
-    multiModal.classList.add('open');
+    openMultiModal(true);
   } else {
-    if (connection) {
-      connection.close();
-      connection = null;
+    if (mqttClient || onlineState !== 'idle') {
+      disconnectOnline(true);
     }
   }
 });
 
 rulesEl.addEventListener('change', () => {
-  const chosenRule = rulesEl.value;
-  if (chosenRule === 'tactical') {
-    ruleInfoBox.innerHTML = `<strong>Règle Tactique :</strong> Pose tes 3 pions, puis choisis librement lequel déplacer vers n'importe quelle case vide. Stratégie pure !`;
-  } else if (chosenRule === 'ghost') {
-    ruleInfoBox.innerHTML = `<strong>Règle Infini Ghost :</strong> 3 pions max par joueur. Poser le 4ème pion fait disparaître le 1er (qui clignote). 0 match nul !`;
-  } else {
-    ruleInfoBox.innerHTML = `<strong>Règle Classique :</strong> Morpion 9 cases traditionnel. Aligne 3 symboles identiques pour remporter la victoire.`;
+  updateRuleInfoBox();
+  if (onlineRole === 'host' && !isOnlineConnected && mqttClient && mqttClient.connected) {
+    publishHostMeta('waiting');
   }
   showToast(`Règle : ${rulesEl.options[rulesEl.selectedIndex].text}`);
 });
 
 blitzTimerEl.addEventListener('change', () => {
+  if (onlineRole === 'host' && !isOnlineConnected && mqttClient && mqttClient.connected) {
+    publishHostMeta('waiting');
+  }
   showToast(`Chrono Blitz : ${blitzTimerEl.options[blitzTimerEl.selectedIndex].text}`);
 });
 
@@ -1712,7 +2239,7 @@ skinSelect.addEventListener('change', (e) => {
 });
 
 levelEl.addEventListener('change', () => {
-  if (modeEl.value === 'ai') newGame();
+  if (modeEl.value === 'ai') newGame(false, false);
 });
 
 themeSelect.addEventListener('change', (e) => {
@@ -1764,28 +2291,75 @@ gameSoundToggle.addEventListener('click', handleSoundToggle);
 homeBgmToggle.addEventListener('click', handleBgmToggle);
 gameBgmToggle.addEventListener('click', handleBgmToggle);
 
-// Modals
+// Modals Multijoueur
 closeMultiModal.addEventListener('click', () => multiModal.classList.remove('open'));
 multiModal.addEventListener('click', (e) => {
   if (e.target === multiModal) multiModal.classList.remove('open');
 });
 
-copyInviteLinkBtn.addEventListener('click', async () => {
-  const inviteUrl = `${window.location.origin}${window.location.pathname}#room=${currentRoomId}`;
+refreshRoomBtn.addEventListener('click', () => {
+  createOnlineRoom();
+});
+
+myRoomCode.addEventListener('click', async () => {
+  if (!currentRoomId || onlineState !== 'waiting') return;
   try {
-    await navigator.clipboard.writeText(inviteUrl);
-    showToast('Lien copié ! Envoie-le à ton adversaire 📋');
+    await navigator.clipboard.writeText(currentRoomId);
+    showToast(`Code ${currentRoomId} copié ! 📋`);
   } catch (_) {
     showToast(`Code salon : ${currentRoomId}`);
   }
 });
 
-joinRoomBtn.addEventListener('click', () => {
-  const code = joinRoomInput.value.trim().toUpperCase();
-  if (code) joinRoom(code);
-  else showToast('Entre un code de salon valide.');
+copyInviteLinkBtn.addEventListener('click', async () => {
+  if (!currentRoomId) return;
+  const inviteUrl = getInviteUrl();
+  try {
+    await navigator.clipboard.writeText(inviteUrl);
+    showToast('Lien copié ! Envoie-le à ton ami 📋');
+  } catch (_) {
+    showToast(`Code salon : ${currentRoomId}`);
+  }
 });
 
+shareInviteBtn.addEventListener('click', async () => {
+  if (!currentRoomId) return;
+  const inviteUrl = getInviteUrl();
+  const shareText = `⚡ Rejoins mon duel NEON MORPION !\nCode du salon : ${currentRoomId}`;
+
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: 'Duel NEON MORPION',
+        text: shareText,
+        url: inviteUrl
+      });
+      return;
+    } catch (_) {}
+  }
+
+  try {
+    await navigator.clipboard.writeText(`${shareText}\n${inviteUrl}`);
+    showToast('Invitation copiée dans le presse-papier ! 📤');
+  } catch (_) {
+    showToast(`Partage ce code : ${currentRoomId}`);
+  }
+});
+
+joinRoomBtn.addEventListener('click', () => {
+  const raw = joinRoomInput.value.trim();
+  if (raw) joinOnlineRoom(raw);
+  else setJoinHelperState('Entre un code de salon ou colle un lien.', 'error');
+});
+
+joinRoomInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    joinRoomBtn.click();
+  }
+});
+
+// Modal Stats
 homeStatsBtn.addEventListener('click', () => {
   updateStatsModal();
   statsModal.classList.add('open');
@@ -1812,7 +2386,7 @@ resetStatsBtn.addEventListener('click', () => {
   showToast('Profil, statistiques et succès réinitialisés !');
 });
 
-// Partage
+// Partage Score
 shareBtn.addEventListener('click', shareScore);
 modalShareBtn.addEventListener('click', shareScore);
 
@@ -1820,7 +2394,7 @@ async function shareScore() {
   const rank = getPlayerRank();
   const winrate = userStats.games > 0 ? Math.round((userStats.wins / userStats.games) * 100) : 0;
   const shareText = `🎮 NEON MORPION\nMon Rang : ${rank.badge} ${rank.name}\n🏆 Succès : ${unlockedAchievements.length}/${ACHIEVEMENTS.length} | 🔥 Streak : ${maxStreak} | Winrate : ${winrate}%\nViens tester :`;
-  const shareUrl = window.location.href;
+  const shareUrl = `${window.location.origin}${window.location.pathname}`;
 
   if (navigator.share) {
     try {
@@ -1870,6 +2444,18 @@ cameraBtn.addEventListener('click', async () => {
 // 13. CHARGEMENT INITIAL & PWA
 // ==========================================
 
+function detectInviteCodeFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const queryCode = params.get('room');
+  if (queryCode) return parseRoomCode(queryCode);
+
+  const hash = window.location.hash;
+  if (hash && hash.toLowerCase().includes('room=')) {
+    return parseRoomCode(hash);
+  }
+  return '';
+}
+
 function initApp() {
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
@@ -1896,29 +2482,41 @@ function initApp() {
   currentSkin = localStorage.getItem('neon_skin') || 'classic';
   skinSelect.value = currentSkin;
 
+  rulesEl.value = 'classic';
+  updateRuleInfoBox();
+
   syncSoundUI(!sound.muted);
   syncBgmUI(false);
-
   updateStreakDisplay();
 
-  // Restauration de l'écran actif en cas de rechargement/rafraîchissement
+  // Détection lien d'invitation (?room=CODE ou #room=CODE)
+  const inviteCode = detectInviteCodeFromUrl();
+  if (inviteCode) {
+    showScreen('home');
+    modeEl.value = 'online';
+    openMultiModal(false);
+    joinOnlineRoom(inviteCode);
+    return;
+  }
+
+  // Restauration de l'écran actif en cas de rechargement (hors mode en ligne)
   const savedScreen = sessionStorage.getItem('neon_active_screen');
-  if (savedScreen === 'game') {
+  if (savedScreen === 'game' && modeEl.value !== 'online') {
     showScreen('game');
     render();
   } else {
     showScreen('home');
   }
-
-  // Détection URL #room= pour connexion P2P directe
-  const hash = window.location.hash;
-  if (hash.startsWith('#room=')) {
-    const inviteCode = hash.replace('#room=', '').trim();
-    if (inviteCode) {
-      showScreen('game');
-      setTimeout(() => joinRoom(inviteCode), 600);
-    }
-  }
 }
+
+// Support changement de hash en direct
+window.addEventListener('hashchange', () => {
+  const code = detectInviteCodeFromUrl();
+  if (code && code !== currentRoomId) {
+    modeEl.value = 'online';
+    openMultiModal(false);
+    joinOnlineRoom(code);
+  }
+});
 
 initApp();

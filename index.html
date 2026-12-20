@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>NEON MORPION — Cyberpunk Arcade & AR</title>
   <meta name="theme-color" content="#55f6ff">
-  <meta name="description" content="L'arène de morpion futuriste avec mode Tactique 3 pions (déplacement libre), Chrono Blitz, succès déblocables et multijoueur P2P en direct.">
+  <meta name="description" content="L'arène de morpion futuriste : mode Classique équilibré, Infini Ghost, Chrono Blitz, succès ELO et duel multijoueur en ligne en temps réel.">
 
   <!-- PWA Manifest & Icônes -->
   <link rel="manifest" href="./manifest.webmanifest">
@@ -14,8 +14,8 @@
 
   <link rel="stylesheet" href="./css/style.css">
 
-  <!-- Librairie WebRTC PeerJS pour le multijoueur P2P sans serveur -->
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- Client temps réel MQTT sur WebSockets sécurisés (WSS) pour multijoueur fiable 4G/5G/Wi-Fi -->
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js" defer></script>
 </head>
 <body>
   <!-- Canvas haute performance pour les particules et feux d'artifice -->
@@ -49,7 +49,7 @@
 
       <header>
         <h1>NEON<br>MORPION</h1>
-        <p class="subtitle">L'arène de duel futuriste. Règle ton match, personnalise tes skins et affronte l'ordinateur ou tes potes !</p>
+        <p class="subtitle">L'arène de duel futuriste. Règle ton match, personnalise tes skins et affronte l'ordinateur ou un ami en direct !</p>
       </header>
 
       <div class="hud" style="margin-bottom: 16px;">
@@ -71,9 +71,8 @@
           <div class="option-group">
             <label for="rules">Règles</label>
             <select id="rules">
-              <option value="tactical">⚡ Tactique (3 pions libre)</option>
-              <option value="ghost">👻 Infini Ghost (Auto-évapore)</option>
-              <option value="classic">🎲 Classique (9 cases)</option>
+              <option value="classic" selected>🎲 Classique (9 cases)</option>
+              <option value="ghost">👻 Infini Ghost (3 pions)</option>
             </select>
           </div>
 
@@ -82,7 +81,7 @@
             <select id="mode">
               <option value="ai">Contre l'IA</option>
               <option value="two">Deux joueurs (Local)</option>
-              <option value="online">🌐 En Ligne (P2P)</option>
+              <option value="online">🌐 En Ligne (Ami)</option>
             </select>
           </div>
 
@@ -106,11 +105,11 @@
           <div class="option-group">
             <label for="skinSelect">Skin Pions</label>
             <select id="skinSelect">
-              <option value="classic">✕ & ○ (Cyber Neon)</option>
-              <option value="combat">⚔️ & 🛡️ (Combat)</option>
-              <option value="cyber">💀 & 🤖 (Dark Net)</option>
-              <option value="cosmic">✦ & 🌀 (Cosmique)</option>
-              <option value="royal">👑 & 💎 (Royauté)</option>
+              <option value="classic">✕ &amp; ○ (Cyber Neon)</option>
+              <option value="combat">⚔️ &amp; 🛡️ (Combat)</option>
+              <option value="cyber">💀 &amp; 🤖 (Dark Net)</option>
+              <option value="cosmic">✦ &amp; 🌀 (Cosmique)</option>
+              <option value="royal">👑 &amp; 💎 (Royauté)</option>
             </select>
           </div>
 
@@ -127,7 +126,7 @@
 
         <!-- Explication dynamique de la règle -->
         <div class="rule-info-box" id="ruleInfoBox">
-          Règle Tactique : Pose tes 3 pions, puis choisis librement lequel déplacer vers une case vide. Stratégie pure !
+          <strong>Règle Classique :</strong> Morpion 9 cases équilibré avec matchs nuls. En duel à deux, le joueur qui commence alterne à chaque manche !
         </div>
 
         <!-- GROS BOUTON START -->
@@ -135,9 +134,9 @@
           ▶ JOUER LE MATCH ⚡
         </button>
 
-        <!-- BOUTON DUEL P2P DIRECT -->
-        <button class="modal-btn" id="homeMultiBtn" style="width:100%;margin-top:10px;">
-          🌐 Créer ou Rejoindre un Duel en Ligne
+        <!-- BOUTON DUEL EN LIGNE DIRECT -->
+        <button class="modal-btn primary" id="homeMultiBtn" style="width:100%;margin-top:10px;">
+          🌐 Jouer en Ligne avec un Ami (Créer / Rejoindre)
         </button>
       </div>
     </section>
@@ -165,7 +164,8 @@
       </div>
 
       <div class="hud">
-        <div class="pill">JOUEUR <strong id="turn">X</strong></div>
+        <div class="pill">TOUR <strong id="turn">X</strong></div>
+        <div class="pill" id="onlineRolePill" style="display:none;">TOI <strong id="onlineRoleVal">X</strong></div>
         <div class="pill">MODE <strong id="modeLabel">vs IA</strong></div>
         <div class="pill">SCORE <strong id="score">0 — 0</strong></div>
         <div class="pill streak-pill" id="streakPill">
@@ -218,36 +218,48 @@
     </section>
   </main>
 
-  <!-- Modal Multijoueur en ligne P2P (WebRTC) -->
+  <!-- Modal Multijoueur en ligne (Temps réel WSS) -->
   <div class="modal-overlay" id="multiModal" role="dialog" aria-modal="true" aria-labelledby="multiTitle">
     <div class="modal-card">
       <div class="modal-header">
         <div class="modal-title" id="multiTitle">
-          <span>🌐</span> DUEL MULTIJOUEUR P2P
+          <span>🌐</span> DUEL EN LIGNE
         </div>
         <button class="modal-close" id="closeMultiModal" aria-label="Fermer la fenêtre">✕</button>
       </div>
 
       <div class="multiplayer-box">
-        <div class="room-code-tag">Votre Salon Privé</div>
-        <div class="room-code-display" id="myRoomCode">CONNECT...</div>
-        <div class="online-status-badge" id="onlineBadge">
-          <span class="dot"></span> <span id="onlineStatusText">Génération du salon...</span>
+        <div class="room-code-tag">1. Inviter un ami (Ton Salon)</div>
+        <div class="room-code-row">
+          <button type="button" class="room-code-display" id="myRoomCode" title="Cliquer pour copier le code">...</button>
+          <button type="button" class="icon-mini-btn" id="refreshRoomBtn" title="Générer un nouveau salon" aria-label="Nouveau code salon">↻</button>
         </div>
-        <div style="margin-top:14px;">
-          <button class="modal-btn primary" id="copyInviteLinkBtn" style="width:100%;">
-            📋 Copier le lien d'invitation
+        <div class="online-status-badge" id="onlineBadge">
+          <span class="dot"></span> <span id="onlineStatusText">Connexion au serveur...</span>
+        </div>
+        <div class="multi-actions-row">
+          <button class="modal-btn primary" id="copyInviteLinkBtn" disabled>
+            📋 Copier le lien
           </button>
+          <button class="modal-btn" id="shareInviteBtn" disabled>
+            📤 Envoyer à un ami
+          </button>
+        </div>
+        <div class="multi-hint" id="localMultiHint" style="display:none;">
+          ℹ️ Tu es en local (<code>localhost</code>) : pour jouer sur 2 appareils, ouvre le jeu depuis son lien en ligne (GitHub Pages) ou teste dans 2 onglets sur cet ordinateur.
         </div>
       </div>
 
-      <div style="text-align:center;color:#8ba2cc;font-size:0.8rem;margin-bottom:8px;">
-        — OU REJOINDRE LE SALON D'UN AMI —
+      <div class="multi-divider">
+        — 2. OU REJOINDRE LE SALON D'UN AMI —
       </div>
 
       <div class="room-join-group">
-        <input type="text" class="room-input" id="joinRoomInput" placeholder="CODE (ex: AB12)" maxlength="10">
-        <button class="modal-btn" id="joinRoomBtn">Rejoindre</button>
+        <input type="text" class="room-input" id="joinRoomInput" placeholder="CODE (ex: E7K4M) ou lien" maxlength="140" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <button class="modal-btn primary" id="joinRoomBtn" style="flex:0 0 auto;padding:10px 16px;">Rejoindre</button>
+      </div>
+      <div class="join-helper-text" id="joinStatusHint">
+        Colle le code de 5 caractères ou le lien d'invitation de ton ami.
       </div>
     </div>
   </div>
