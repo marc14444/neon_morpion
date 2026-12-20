@@ -1,13 +1,13 @@
 // ==========================================
-// SERVICE WORKER — NEON MORPION (PWA v3.0.0)
+// SERVICE WORKER — NEON MORPION (PWA v3.1.0)
 // ==========================================
 
-const CACHE_NAME = 'neon-morpion-v3.0.0';
+const CACHE_NAME = 'neon-morpion-v3.1.0';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
-  './css/style.css',
-  './js/script.js',
+  './css/style.css?v=3.1.0',
+  './js/script.js?v=3.1.0',
   './manifest.webmanifest',
   './icons/icon.svg'
 ];
@@ -35,41 +35,30 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Ignore les requêtes externes (CDN, brokers WSS) pour le cache statique
-  if (!event.request.url.startsWith(self.location.origin)) {
+  // Ignore les requêtes non-GET et les requêtes externes (CDN, brokers WSS)
+  if (event.request.method !== 'GET' || !event.request.url.startsWith(self.location.origin)) {
     return;
   }
 
-  // Pour la page HTML principale (navigation) : Network First avec fallback Cache
-  if (event.request.mode === 'navigate') {
-    event.respondWith(
-      fetch(event.request)
-        .then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
-            const responseClone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
-          }
-          return networkResponse;
-        })
-        .catch(() => caches.match('./index.html'))
-    );
-    return;
-  }
-
-  // Pour les autres assets (CSS, JS, SVG) : Stale-While-Revalidate
+  // Network-First pour TOUS les fichiers de l'app (HTML, CSS, JS) afin d'éviter
+  // tout décalage de version entre appareils ; repli cache uniquement hors-ligne.
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      const fetchPromise = fetch(event.request)
-        .then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
-            const responseClone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+    fetch(event.request)
+      .then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+          const responseClone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+        }
+        return networkResponse;
+      })
+      .catch(() => {
+        return caches.match(event.request).then((cachedResponse) => {
+          if (cachedResponse) return cachedResponse;
+          if (event.request.mode === 'navigate') {
+            return caches.match('./index.html');
           }
-          return networkResponse;
-        })
-        .catch(() => cachedResponse);
-
-      return cachedResponse || fetchPromise;
-    })
+          return undefined;
+        });
+      })
   );
 });

@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
   <link rel="apple-touch-icon" href="./icons/icon.svg">
 
-  <link rel="stylesheet" href="./css/style.css">
+  <link rel="stylesheet" href="./css/style.css?v=3.1.0">
 
   <!-- Client temps réel MQTT sur WebSockets sécurisés (WSS) pour multijoueur fiable 4G/5G/Wi-Fi -->
   <script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js" defer></script>
@@ -223,7 +223,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <div class="modal-title" id="multiTitle">
-          <span>🌐</span> DUEL EN LIGNE
+          <span>🌐</span> DUEL EN LIGNE <span style="font-size:0.68rem;opacity:0.65;font-weight:700;">v3.1</span>
         </div>
         <button class="modal-close" id="closeMultiModal" aria-label="Fermer la fenêtre">✕</button>
       </div>
@@ -232,7 +232,7 @@
         <div class="room-code-tag">1. Inviter un ami (Ton Salon)</div>
         <div class="room-code-row">
           <button type="button" class="room-code-display" id="myRoomCode" title="Cliquer pour copier le code">...</button>
-          <button type="button" class="icon-mini-btn" id="refreshRoomBtn" title="Générer un nouveau salon" aria-label="Nouveau code salon">↻</button>
+          <button type="button" class="icon-mini-btn" id="refreshRoomBtn" title="Nouveau salon / changer de serveur" aria-label="Nouveau code salon">↻</button>
         </div>
         <div class="online-status-badge" id="onlineBadge">
           <span class="dot"></span> <span id="onlineStatusText">Connexion au serveur...</span>
@@ -246,7 +246,7 @@
           </button>
         </div>
         <div class="multi-hint" id="localMultiHint" style="display:none;">
-          ℹ️ Tu es en local (<code>localhost</code>) : pour jouer sur 2 appareils, ouvre le jeu depuis son lien en ligne (GitHub Pages) ou teste dans 2 onglets sur cet ordinateur.
+          ℹ️ Tu es en local (<code>localhost</code>) : sur 2 appareils, vérifie qu'ils affichent tous les deux <strong>v3.1</strong> ci-dessus. Pour jouer à distance, partage le code de 5 caractères !
         </div>
       </div>
 
@@ -255,7 +255,7 @@
       </div>
 
       <div class="room-join-group">
-        <input type="text" class="room-input" id="joinRoomInput" placeholder="CODE (ex: E7K4M) ou lien" maxlength="140" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <input type="text" class="room-input" id="joinRoomInput" placeholder="CODE (ex: E7K4M) ou lien" maxlength="140" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go">
         <button class="modal-btn primary" id="joinRoomBtn" style="flex:0 0 auto;padding:10px 16px;">Rejoindre</button>
       </div>
       <div class="join-helper-text" id="joinStatusHint">
@@ -321,6 +321,6 @@
   <!-- Notification Toast -->
   <div class="toast" id="toast">Score copié dans le presse-papier ! 🔥</div>
 
-  <script src="./js/script.js" defer></script>
+  <script src="./js/script.js?v=3.1.0" defer></script>
 </body>
 </html>

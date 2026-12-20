@@ -1088,19 +1088,39 @@ function disconnectOnline(notifyOpponent = true) {
   stopPing();
 
   if (mqttClient) {
+    const clientToClose = mqttClient;
+    mqttClient = null;
     try {
-      if (notifyOpponent && mqttClient.connected && currentRoomId) {
+      const shouldFlush = notifyOpponent && clientToClose.connected && currentRoomId;
+      if (shouldFlush) {
         if (isOnlineConnected) {
-          publishOnlineEvent('leave', { reason: 'left' });
+          const topics = getRoomTopics(currentRoomId);
+          clientToClose.publish(topics.events, JSON.stringify({
+            senderId: myClientId,
+            msgId: `${myClientId}_${Date.now()}_leave`,
+            type: 'leave',
+            payload: { reason: 'left' }
+          }), { qos: 0, retain: false });
         }
         if (onlineRole === 'host') {
-          publishHostMeta('closed');
+          const topics = getRoomTopics(currentRoomId);
+          clientToClose.publish(topics.meta, JSON.stringify({
+            status: 'closed',
+            hostId: myClientId,
+            guestId: opponentId,
+            updatedAt: Date.now()
+          }), { qos: 0, retain: true });
         }
       }
-      mqttClient.removeAllListeners();
-      mqttClient.end(true);
+      clientToClose.removeAllListeners();
+      if (shouldFlush) {
+        setTimeout(() => {
+          try { clientToClose.end(true); } catch (_) {}
+        }, 180);
+      } else {
+        clientToClose.end(true);
+      }
     } catch (_) {}
-    mqttClient = null;
   }
 
   activeBrokerKey = null;
@@ -1114,7 +1134,7 @@ function disconnectOnline(notifyOpponent = true) {
   setShareButtonsEnabled(false);
 }
 
-function connectToMqttBroker(brokerKey, timeoutMs = 5500) {
+function connectToMqttBroker(brokerKey, timeoutMs = 9000) {
   const broker = MQTT_BROKERS[brokerKey];
   if (!broker) return Promise.reject(new Error('Serveur inconnu'));
 
@@ -1126,6 +1146,8 @@ function connectToMqttBroker(brokerKey, timeoutMs = 5500) {
     try {
       client = window.mqtt.connect(broker.url, {
         clientId: uniqueClientId,
+        protocolVersion: 4,
+        timerVariant: 'native',
         clean: true,
         connectTimeout: timeoutMs,
         reconnectPeriod: 2000,
@@ -1143,7 +1165,7 @@ function connectToMqttBroker(brokerKey, timeoutMs = 5500) {
         client.removeAllListeners();
         client.end(true);
       } catch (_) {}
-      reject(new Error(`Timeout serveur ${broker.name}`));
+      reject(new Error(`Serveur ${broker.name} injoignable (délai dépassé).`));
     }, timeoutMs);
 
     const onConnect = () => {
@@ -1170,12 +1192,12 @@ function connectToMqttBroker(brokerKey, timeoutMs = 5500) {
   });
 }
 
-async function connectFirstAvailableBroker(preferredKeys = BROKER_PRIORITY) {
+async function connectFirstAvailableBroker(preferredKeys = BROKER_PRIORITY, timeoutMs = 8000) {
   await ensureMqttLoaded();
   let lastError = null;
   for (const key of preferredKeys) {
     try {
-      return await connectToMqttBroker(key, 5000);
+      return await connectToMqttBroker(key, timeoutMs);
     } catch (err) {
       lastError = err;
     }
@@ -1249,7 +1271,7 @@ function attachClientLifecycle(client, code, token) {
   });
 }
 
-async function createOnlineRoom() {
+async function createOnlineRoom(preferredBrokerKey = null) {
   disconnectOnline(true);
   const token = ++onlineSessionToken;
 
@@ -1261,8 +1283,12 @@ async function createOnlineRoom() {
   setOnlineBadgeState('connecting', 'Connexion au serveur temps réel...');
   setJoinHelperState("Colle le code de 5 caractères ou le lien d'invitation de ton ami.");
 
+  const order = preferredBrokerKey && MQTT_BROKERS[preferredBrokerKey]
+    ? [preferredBrokerKey, ...BROKER_PRIORITY.filter((k) => k !== preferredBrokerKey)]
+    : BROKER_PRIORITY;
+
   try {
-    const { client, brokerKey } = await connectFirstAvailableBroker(BROKER_PRIORITY);
+    const { client, brokerKey } = await connectFirstAvailableBroker(order, 8000);
     if (token !== onlineSessionToken) {
       try { client.end(true); } catch (_) {}
       return;
@@ -1281,11 +1307,12 @@ async function createOnlineRoom() {
       return;
     }
 
+    const brokerName = MQTT_BROKERS[brokerKey]?.name || brokerKey;
     onlineState = 'waiting';
     myRoomCode.textContent = code;
     setShareButtonsEnabled(true);
     publishHostMeta('waiting');
-    setOnlineBadgeState('waiting', `Salon prêt ! En attente d'un ami... ⏳`);
+    setOnlineBadgeState('waiting', `Salon prêt (${brokerName}) — En attente d'un ami... ⏳`);
   } catch (err) {
     if (token !== onlineSessionToken) return;
     onlineState = 'idle';
@@ -1318,19 +1345,31 @@ async function joinOnlineRoom(rawInput) {
   onlineState = 'joining';
   myOnlineSymbol = 'O';
   currentRoomId = code;
+  myRoomCode.textContent = '---';
   joinRoomInput.value = code;
   joinRoomBtn.disabled = true;
   joinRoomBtn.textContent = 'Connexion...';
-  setOnlineBadgeState('connecting', `Connexion au salon ${code}...`);
-  setJoinHelperState(`Recherche du salon ${code} en cours...`);
 
   const prefix = code[0];
-  const preferredBrokers = MQTT_BROKERS[prefix]
-    ? [prefix, ...BROKER_PRIORITY.filter((k) => k !== prefix)]
-    : BROKER_PRIORITY;
+  const targetBroker = MQTT_BROKERS[prefix];
+  const brokerLabel = targetBroker ? targetBroker.name : 'serveur';
+  // Toujours se connecter STRICTEMENT au broker encodé dans le code pour éviter toute désynchronisation
+  const targetKeys = targetBroker ? [prefix] : BROKER_PRIORITY;
+
+  setOnlineBadgeState('connecting', `Connexion à ${brokerLabel}...`);
+  setJoinHelperState(`Connexion au serveur ${brokerLabel} pour le salon ${code}...`);
 
   try {
-    const { client, brokerKey } = await connectFirstAvailableBroker(preferredBrokers);
+    let connResult;
+    try {
+      connResult = await connectFirstAvailableBroker(targetKeys, 8500);
+    } catch (_) {
+      if (token !== onlineSessionToken) return;
+      setJoinHelperState(`Nouvelle tentative sur ${brokerLabel}...`);
+      connResult = await connectFirstAvailableBroker(targetKeys, 8500);
+    }
+
+    const { client, brokerKey } = connResult;
     if (token !== onlineSessionToken) {
       try { client.end(true); } catch (_) {}
       return;
@@ -1347,7 +1386,9 @@ async function joinOnlineRoom(rawInput) {
       return;
     }
 
-    setOnlineBadgeState('connecting', `Salon ${code} contacté, attente de l'hôte...`);
+    const activeName = MQTT_BROKERS[brokerKey]?.name || brokerLabel;
+    setOnlineBadgeState('connecting', `Connecté (${activeName}) — Appel du salon ${code}...`);
+    setJoinHelperState(`Connecté à ${activeName} ! En attente de réponse de l'hôte ${code}...`);
 
     const sendJoinRequest = () => {
       if (token !== onlineSessionToken || isOnlineConnected) return;
@@ -1355,22 +1396,22 @@ async function joinOnlineRoom(rawInput) {
     };
 
     sendJoinRequest();
-    joinRetryInterval = setInterval(sendJoinRequest, 2000);
+    joinRetryInterval = setInterval(sendJoinRequest, 1500);
 
     joinTimeoutTimer = setTimeout(() => {
       if (token !== onlineSessionToken || isOnlineConnected) return;
       disconnectOnline(false);
       resetJoinButtonUI();
-      setOnlineBadgeState('error', `Salon ${code} introuvable ou expiré.`);
-      setJoinHelperState(`Aucun hôte actif sur le code ${code}. Vérifie le code avec ton ami.`, 'error');
+      setOnlineBadgeState('error', `Salon ${code} introuvable (${activeName}).`);
+      setJoinHelperState(`Aucun hôte actif sur ${code}. Vérifie que les 2 appareils affichent bien v3.1 et que le salon est ouvert.`, 'error');
       showToast(`Salon ${code} introuvable.`);
-    }, 14000);
+    }, 16000);
   } catch (err) {
     if (token !== onlineSessionToken) return;
     disconnectOnline(false);
     resetJoinButtonUI();
-    setOnlineBadgeState('error', 'Impossible de joindre le serveur en ligne.');
-    setJoinHelperState(err.message || 'Vérifie ta connexion Internet et réessaie.', 'error');
+    setOnlineBadgeState('error', `Impossible de joindre ${brokerLabel}.`);
+    setJoinHelperState(`Réseau bloqué ou hors ligne sur ${brokerLabel}. Clique ↻ sur l'autre appareil pour changer de serveur.`, 'error');
     showToast('Erreur réseau lors de la connexion.');
   }
 }
@@ -1631,14 +1672,10 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-window.addEventListener('pagehide', () => {
-  if (mqttClient && mqttClient.connected && currentRoomId) {
-    if (isOnlineConnected) {
-      publishOnlineEvent('leave', { reason: 'pagehide' });
-    }
-    if (onlineRole === 'host') {
-      publishHostMeta('closed');
-    }
+// Ne pas fermer le salon sur pagehide (iOS/Android déclenchent pagehide au passage sur WhatsApp/Messages !)
+window.addEventListener('beforeunload', () => {
+  if (mqttClient && mqttClient.connected && currentRoomId && isOnlineConnected) {
+    publishOnlineEvent('leave', { reason: 'unload' });
   }
 });
 
@@ -2297,29 +2334,45 @@ multiModal.addEventListener('click', (e) => {
   if (e.target === multiModal) multiModal.classList.remove('open');
 });
 
+async function copyTextSafe(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
 refreshRoomBtn.addEventListener('click', () => {
-  createOnlineRoom();
+  const nextBroker = activeBrokerKey === 'E' ? 'H' : 'E';
+  createOnlineRoom(nextBroker);
 });
 
 myRoomCode.addEventListener('click', async () => {
   if (!currentRoomId || onlineState !== 'waiting') return;
-  try {
-    await navigator.clipboard.writeText(currentRoomId);
-    showToast(`Code ${currentRoomId} copié ! 📋`);
-  } catch (_) {
-    showToast(`Code salon : ${currentRoomId}`);
-  }
+  const copied = await copyTextSafe(currentRoomId);
+  showToast(copied ? `Code ${currentRoomId} copié ! 📋` : `Code salon : ${currentRoomId}`);
 });
 
 copyInviteLinkBtn.addEventListener('click', async () => {
   if (!currentRoomId) return;
   const inviteUrl = getInviteUrl();
-  try {
-    await navigator.clipboard.writeText(inviteUrl);
-    showToast('Lien copié ! Envoie-le à ton ami 📋');
-  } catch (_) {
-    showToast(`Code salon : ${currentRoomId}`);
-  }
+  const copied = await copyTextSafe(inviteUrl);
+  showToast(copied ? 'Lien copié ! Envoie-le à ton ami 📋' : `Code salon : ${currentRoomId}`);
 });
 
 shareInviteBtn.addEventListener('click', async () => {
@@ -2338,12 +2391,8 @@ shareInviteBtn.addEventListener('click', async () => {
     } catch (_) {}
   }
 
-  try {
-    await navigator.clipboard.writeText(`${shareText}\n${inviteUrl}`);
-    showToast('Invitation copiée dans le presse-papier ! 📤');
-  } catch (_) {
-    showToast(`Partage ce code : ${currentRoomId}`);
-  }
+  const copied = await copyTextSafe(`${shareText}\n${inviteUrl}`);
+  showToast(copied ? 'Invitation copiée dans le presse-papier ! 📤' : `Partage ce code : ${currentRoomId}`);
 });
 
 joinRoomBtn.addEventListener('click', () => {
@@ -2458,19 +2507,18 @@ function detectInviteCodeFromUrl() {
 
 function initApp() {
   if ('serviceWorker' in navigator) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !swReloading) {
+        swReloading = true;
+        window.location.reload();
+      }
+    });
+
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').then((registration) => {
         registration.update().catch(() => {});
-        registration.addEventListener('updatefound', () => {
-          const newWorker = registration.installing;
-          if (newWorker) {
-            newWorker.addEventListener('statechange', () => {
-              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                showToast('Nouvelle version PWA prête ! Rafraîchissez pour en profiter. ⚡');
-              }
-            });
-          }
-        });
       }).catch(() => {});
     });
   }
